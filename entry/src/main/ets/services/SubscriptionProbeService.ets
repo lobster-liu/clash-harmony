@@ -45,6 +45,16 @@ export interface ProbeApplyResult {
   path: string;
 }
 
+export interface ProbeMergeResult {
+  ok: boolean;
+  message: string;
+  state: ProfileState;
+  path: string;
+  nodeCount: number;
+  sources: number;
+  duplicates: number;
+}
+
 export class SubscriptionProbeService {
   /**
    * 把订阅文本里的 proxies 条目原样切出来（兼容缩进与顶格两种写法）。
@@ -260,26 +270,10 @@ export class SubscriptionProbeService {
       return { ok: false, message: '没有可用节点，未生成配置', state: await ProfileStore.load(context), path: '' };
     }
 
-    const body: string[] = [];
-    body.push('proxies:');
-    for (let index = 0; index < kept.length; index++) {
-      const entry: ProbeEntry = kept[index];
-      const dashIndent: number = SubscriptionProbeService.entryDashIndent(entry.lines);
-      for (let lineIndex = 0; lineIndex < entry.lines.length; lineIndex++) {
-        const line: string = entry.lines[lineIndex];
-        if (line.trim().length === 0) {
-          continue;
-        }
-        const indent: number = SubscriptionProbeService.indentOf(line);
-        const shifted: number = indent >= dashIndent ? indent - dashIndent : 0;
-        body.push(`${SubscriptionProbeService.spaces(2 + shifted)}${line.trim()}`);
-      }
-    }
-
     const dir: string = `${context.filesDir}/profiles`;
     await SubscriptionProbeService.ensureDir(dir);
     const path: string = `${dir}/probe_${Date.now()}.yaml`;
-    await SubscriptionProbeService.writeText(path, `${body.join('\n')}\n`);
+    await SubscriptionProbeService.writeText(path, SubscriptionProbeService.renderProxies(kept));
 
     let baseName: string = profileName.trim();
     while (baseName.endsWith(AVAILABLE_SUFFIX)) {
@@ -297,8 +291,162 @@ export class SubscriptionProbeService {
     };
   }
 
-  private static async testOne(name: string, options: ProbeOptions): Promise<number> {
-    let best: number = -1;
+  /**
+   * 把所有配置里的节点合并成一份本地配置。
+   * 目的：多份订阅的节点放进同一个配置，交给 url-test 分组自动切换，
+   * 而不是「一份订阅一份配置、某个配置全灭时再手工切」。
+   * 完全相同的节点定义只保留一份；同名但定义不同的节点自动加序号。
+   */
+  static async mergeProfiles(context: common.Context, state: ProfileState): Promise<ProbeMergeResult> {
+    const seen: Set<string> = new Set<string>();
+    const nameCounts: Map<string, number> = new Map<string, number>();
+    const merged: ProbeEntry[] = [];
+    let sources: number = 0;
+    let duplicates: number = 0;
+
+    for (let index = 0; index < state.items.length; index++) {
+      const item: ClashProfile = state.items[index];
+      if (item.filePath.length === 0) {
+        continue;
+      }
+      let text: string = '';
+      try {
+        const exists: boolean = await fileIo.access(item.filePath);
+        if (!exists) {
+          continue;
+        }
+        text = await fileIo.readText(item.filePath);
+      } catch (err) {
+        continue;
+      }
+      const entries: ProbeEntry[] = SubscriptionProbeService.splitProxyEntries(text);
+      if (entries.length === 0) {
+        continue;
+      }
+      sources += 1;
+
+      for (let entryIndex = 0; entryIndex < entries.length; entryIndex++) {
+        const entry: ProbeEntry = entries[entryIndex];
+        const signature: string = SubscriptionProbeService.entrySignature(entry);
+        if (signature.length > 0 && seen.has(signature)) {
+          duplicates += 1;
+          continue;
+        }
+        if (signature.length > 0) {
+          seen.add(signature);
+        }
+
+        const used: number = nameCounts.has(entry.name) ? nameCounts.get(entry.name) as number : 0;
+        nameCounts.set(entry.name, used + 1);
+        if (used === 0) {
+          merged.push(entry);
+          continue;
+        }
+
+        let suffix: number = used + 1;
+        let candidate: string = `${entry.name} #${suffix}`;
+        while (nameCounts.has(candidate)) {
+          suffix += 1;
+          candidate = `${entry.name} #${suffix}`;
+        }
+        nameCounts.set(candidate, 1);
+        merged.push(SubscriptionProbeService.renamedEntry(entry, candidate));
+      }
+    }
+
+    if (merged.length === 0) {
+      return {
+        ok: false,
+        message: '没有可合并的节点：先导入并更新至少一个订阅。',
+        state: state,
+        path: '',
+        nodeCount: 0,
+        sources: sources,
+        duplicates: duplicates
+      };
+    }
+
+    const dir: string = `${context.filesDir}/profiles`;
+    await SubscriptionProbeService.ensureDir(dir);
+    const path: string = `${dir}/merged_${Date.now()}.yaml`;
+    await SubscriptionProbeService.writeText(path, SubscriptionProbeService.renderProxies(merged));
+
+    const traffic: string = duplicates > 0
+      ? `来自 ${sources} 个配置 / 去掉 ${duplicates} 个重复`
+      : `来自 ${sources} 个配置`;
+    const profile: ClashProfile = createLocalProfile('全部订阅合并', path, merged.length, traffic);
+    const next: ProfileState = await ProfileStore.addLocal(context, profile);
+
+    return {
+      ok: true,
+      message: `已合并 ${sources} 个配置：${merged.length} 个节点${duplicates > 0 ? `（去掉 ${duplicates} 个重复）` : ''}，已设为当前配置；点「断开」再「连接」后由 ♻️ 自动选择 在全部节点里自动切换。`,
+      state: next,
+      path: path,
+      nodeCount: merged.length,
+      sources: sources,
+      duplicates: duplicates
+    };
+  }
+
+  private static renderProxies(entries: ProbeEntry[]): string {
+    const body: string[] = ['proxies:'];
+    for (let index = 0; index < entries.length; index++) {
+      const entry: ProbeEntry = entries[index];
+      const dashIndent: number = SubscriptionProbeService.entryDashIndent(entry.lines);
+      for (let lineIndex = 0; lineIndex < entry.lines.length; lineIndex++) {
+        const line: string = entry.lines[lineIndex];
+        if (line.trim().length === 0) {
+          continue;
+        }
+        const indent: number = SubscriptionProbeService.indentOf(line);
+        const shifted: number = indent >= dashIndent ? indent - dashIndent : 0;
+        body.push(`${SubscriptionProbeService.spaces(2 + shifted)}${line.trim()}`);
+      }
+    }
+    return `${body.join('\n')}\n`;
+  }
+
+  /** 节点定义的指纹：去掉 name 行后的其余字段，用来识别「同一个节点出现两次」。 */
+  private static entrySignature(entry: ProbeEntry): string {
+    const parts: string[] = [];
+    for (let index = 0; index < entry.lines.length; index++) {
+      const trimmed: string = entry.lines[index].trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+      if (SubscriptionProbeService.isNameLine(trimmed)) {
+        continue;
+      }
+      parts.push(trimmed);
+    }
+    return parts.join('|');
+  }
+
+  /** 兼容两种写法：`- name: x`（名字在短横线上）与 `- type: x` / `name: x`（名字在后续行）。 */
+  private static isNameLine(trimmed: string): boolean {
+    return trimmed.startsWith('- name:') || trimmed.startsWith('name:') || trimmed === '- name' || trimmed === 'name';
+  }
+
+  private static renamedEntry(entry: ProbeEntry, name: string): ProbeEntry {
+    const lines: string[] = [];
+    let replaced: boolean = false;
+    for (let index = 0; index < entry.lines.length; index++) {
+      const line: string = entry.lines[index];
+      const match: RegExpMatchArray | null = line.match(/^(\s*(?:-\s*)?name:\s*)(.*)$/);
+      if (match !== null && !replaced) {
+        lines.push(`${match[1]}${SubscriptionProbeService.scalar(name)}`);
+        replaced = true;
+        continue;
+      }
+      lines.push(line);
+    }
+    if (!replaced) {
+      lines.unshift(`  - name: ${SubscriptionProbeService.scalar(name)}`);
+    }
+    return { name: name, lines: lines };
+  }
+
+  private static async testOne(name: string, options: ProbeOptions): Promise<number> {    let best: number = -1;
     const targets: string[] = options.targets.length > 0 ? options.targets : ['https://www.gstatic.com/generate_204'];
     for (let index = 0; index < targets.length; index++) {
       const result: ControllerTextResult = await MihomoControllerService.testDelay(name, options.timeoutMs, targets[index]);

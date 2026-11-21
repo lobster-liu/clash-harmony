@@ -417,7 +417,7 @@ export class RuleTemplateService {
       `  - name: ${name}`,
       '    type: url-test',
       `    url: ${SPEEDTEST_URL}`,
-      '    interval: 300',
+      '    interval: 60',
       '    tolerance: 50',
       '    lazy: false',
       '    proxies:'
