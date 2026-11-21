@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
+import { connection } from '@kit.NetworkKit';
 import { ClashProfile, ProfileState } from '../models/Profile';
 import { CoreService } from './CoreService';
 import { ConvertedSubscription, GenericSubscriptionConverterService } from './GenericSubscriptionConverterService';
@@ -110,8 +111,45 @@ export class RuntimeConfigService {
       '    - 223.5.5.5',
       '    - 119.29.29.29'
     ];
-    const sections: string[] = [base, managed.join('\n'), dns.join('\n')];
+
+    // 局域网主机名（.lan / .local / 路由器自己的域名）只有路由器 DNS 认得，
+    // 所以把 DHCP 下发的 DNS 单独指给这些后缀。取不到就跳过，行为退回原来的公共 DNS。
+    const lanDns: string[] = RuntimeConfigService.lanDnsServers();
+    if (lanDns.length > 0) {
+      const list: string = `[${lanDns.join(', ')}]`;
+      dns.push('  nameserver-policy:');
+      dns.push(`    "+.lan": ${list}`);
+      dns.push(`    "+.local": ${list}`);
+      dns.push(`    "+.home.arpa": ${list}`);
+      dns.push(`    "+.router": ${list}`);
+    }
+
+    // 把进隧道的 53 端口解析统一交给内核 DNS（否则 App 的查询会直连出去，
+    // nameserver-policy 不会生效），这样上面的局域网后缀策略才起作用。
+    const managedFinal: string[] = managed.concat(['dns-hijack:', '  - any:53']);
+    const sections: string[] = [base, managedFinal.join('\n'), dns.join('\n')];
     return `${sections.join('\n\n')}\n`;
+  }
+
+  /**
+   * 读取当前默认网络（通常是 Wi-Fi）DHCP 下发的 DNS，用作局域网域名的解析器。
+   * 拿不到（未连接、系统不允许）时返回空数组。
+   */
+  private static lanDnsServers(): string[] {
+    const servers: string[] = [];
+    try {
+      const netHandle: connection.NetHandle = connection.getDefaultNetSync();
+      const properties: connection.ConnectionProperties = connection.getConnectionPropertiesSync(netHandle);
+      for (let index = 0; index < properties.dnses.length && servers.length < 2; index++) {
+        const address: string = properties.dnses[index].address;
+        if (address.length > 0 && address.indexOf(':') < 0) {
+          servers.push(address);
+        }
+      }
+    } catch (err) {
+      return servers;
+    }
+    return servers;
   }
 
   private static removeManagedTopLevelKeys(text: string): string {
@@ -130,7 +168,8 @@ export class RuntimeConfigService {
       'unified-delay',
       'tcp-concurrent',
       'find-process-mode',
-      'global-client-fingerprint'
+      'global-client-fingerprint',
+      'dns-hijack'
     ];
     const managedBlockKeys: string[] = [
       'dns',

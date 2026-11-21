@@ -344,6 +344,32 @@ export class RuleTemplateService {
 
   private static buildRules(): string[] {
     const rules: string[] = [
+      // 局域网 / 私网：全部显式直连。
+      // VPN 默认路由会把这些包一起收进隧道，虽然 GEOSITE,private 也能命中，
+      // 但广播/发现类报文（mDNS、SSDP、DLNA）在隧道里根本走不通，
+      // 所以这里用 CIDR 精确覆盖，保证「开 VPN 也能访问 192.168.x.x」。
+      '  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+      '  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve',
+      '  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve',
+      '  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve',
+      '  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve',
+      '  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve',
+      '  - IP-CIDR,224.0.0.0/4,DIRECT,no-resolve',
+      '  - IP-CIDR,255.255.255.255/32,DIRECT,no-resolve',
+      '  - DOMAIN-SUFFIX,lan,DIRECT',
+      '  - DOMAIN-SUFFIX,local,DIRECT',
+      '  - DOMAIN-SUFFIX,home.arpa,DIRECT',
+      // 系统与应用的「联网自检」必须直连：
+      // 这些探测一旦被塞进节点，系统就会判定「无网络」，
+      // 依赖系统网络状态的 App（如眼镜助手的语音确认）会一直提示确认手机网络。
+      '  - DOMAIN,connectivitycheck.platform.hicloud.com,DIRECT',
+      '  - DOMAIN,connectivitycheck.platform.huawei.com,DIRECT',
+      '  - DOMAIN,connectivitycheck.gstatic.com,DIRECT',
+      '  - DOMAIN,www.msftconnecttest.com,DIRECT',
+      '  - DOMAIN-SUFFIX,hicloud.com,DIRECT',
+      '  - DOMAIN-SUFFIX,huaweicloud.com,DIRECT',
+      '  - DOMAIN-SUFFIX,dbankcloud.com,DIRECT',
+      '  - DOMAIN-SUFFIX,dbankcdn.com,DIRECT',
       '  - GEOSITE,adobe,🟥 Adobe',
       '  - GEOSITE,private,DIRECT',
       '  - GEOIP,private,DIRECT,no-resolve',
