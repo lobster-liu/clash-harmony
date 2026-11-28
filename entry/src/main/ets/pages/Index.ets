@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { fileIo } from '@kit.CoreFileKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ClashConfigParserService, ParsedConfigSummary, ParsedProxyNode } from '../services/ClashConfigParserService';
 import { ClipboardImportResult, ClipboardImportService } from '../services/ClipboardImportService';
@@ -176,6 +176,8 @@ struct Index {
   @State private probeProgress: string = '';
   @State private probeLimit: number = 300;
   @State private probeStrict: boolean = true;
+  @State private exporting: boolean = false;
+  @State private exportStatus: string = '';
   @State private mergingProfiles: boolean = false;
   @State private mergeStatus: string = '把所有配置里的节点合成一份，交给 ♻️ 自动选择 在全部节点里自动切换。';
   @State private importSegment: string = '订阅';
@@ -838,6 +840,50 @@ struct Index {
       this.probeRunning = false;
     }
   }
+  /**
+   * 把当前运行配置（proxies + 分组 + 规则 + dns 的完整 YAML）导出到用户选的目录，
+   * 方便拿到别的客户端（Karing / NekoBox / ClashBox）或发给别人。
+   */
+  private async exportCurrentConfig(): Promise<void> {
+    if (this.exporting) {
+      return;
+    }
+    this.exporting = true;
+    this.exportStatus = '正在准备导出…';
+    try {
+      const context = getContext(this) as common.UIAbilityContext;
+      const source: string = `${context.filesDir}/runtime/current.yaml`;
+      const exists: boolean = await fileIo.access(source);
+      if (!exists) {
+        this.exportStatus = '还没有生成运行配置：先点「连接」跑一次，再来导出。';
+        return;
+      }
+      const text: string = await fileIo.readText(source);
+      const now: Date = new Date();
+      const pad: (value: number) => string = (value: number) => value < 10 ? `0${value}` : `${value}`;
+      const stamp: string = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+      const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      options.newFileNames = [`clash-harmony-${stamp}.yaml`];
+      const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
+      const uris: string[] = await documentPicker.save(options);
+      if (uris.length === 0) {
+        this.exportStatus = '已取消导出。';
+        return;
+      }
+      const file = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      await fileIo.write(file.fd, text);
+      fileIo.closeSync(file);
+      const stat = fileIo.statSync(uris[0]);
+      const savedName: string = decodeURIComponent(uris[0].slice(uris[0].lastIndexOf('/') + 1));
+      this.exportStatus = `已导出 ${savedName}（${Math.round(stat.size / 1024)} KB，含分组与规则），可直接导入其它客户端。`;
+      this.recordLog('info', this.exportStatus);
+    } catch (err) {
+      this.exportStatus = `导出失败：${err instanceof Error ? err.message : '未知错误'}`;
+    } finally {
+      this.exporting = false;
+    }
+  }
+
   private async readProfileText(path: string): Promise<string> {
     try {
       return await fileIo.readText(path);
@@ -2351,6 +2397,20 @@ struct Index {
       }
       .width('100%')
       .justifyContent(FlexAlign.Start)
+
+      Row({ space: 8 }) {
+        Button(this.exporting ? '导出中…' : '导出当前配置')
+          .height(32).fontSize(13).fontColor('#FFFFFF').borderRadius(8)
+          .backgroundColor(this.exporting ? '#94A3B8' : '#7C3AED')
+          .enabled(!this.exporting)
+          .onClick(() => { this.exportCurrentConfig() })
+        Text('含分组与规则的完整 YAML，可导入其它客户端').fontSize(11).fontColor('#64748B')
+      }
+      .width('100%')
+
+      if (this.exportStatus.length > 0) {
+        Text(this.exportStatus).fontSize(12).fontColor('#7C3AED').width('100%')
+      }
 
       Text(this.mergeStatus).fontSize(12).fontColor('#475569').width('100%')
 
