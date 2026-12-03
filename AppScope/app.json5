@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "io.github.clashharmony.app",
     "vendor": "clash-harmony",
-    "versionCode": 1000000,
-    "versionName": "0.1.0",
+    "versionCode": 3000008,
+    "versionName": "0.3.8",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

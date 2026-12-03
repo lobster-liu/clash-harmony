@@ -429,3 +429,22 @@ $HDC -t <device-serial> install -r entry/build/default/outputs/default/entry-def
 | 配置 | 诊断 |
 | --- | --- |
 | <img src="docs/screenshots/real-device-profiles.png" width="260" alt="配置页真机截图"> | <img src="docs/screenshots/real-device-diagnostics.png" width="260" alt="诊断页真机截图"> |
+
+## 本 fork 真机截图（v0.3.8，HUAWEI Pura X Max / HOP-AL10 / API 26）
+
+以下截图对应本 fork 在 v0.3.8 的实际界面，与上游 `real-device-*.png` 的差异体现了 v0.1.x → v0.3.8 的改动：
+
+- **首页**：显示运行模式「规则」/「全局」/「直连」三态、连接状态与实时流量；
+- **代理**：新增「全部节点（配置）」合成组（首项、默认选中），右上角是 `节点 N 个 · 分组 M 个 · 当前组 …`，列表每行右侧显示协议类型（Hysteria2 / Vless / Shadowsocks / AnyTLS …）；GLOBAL 不再作为可选组出现，避免和「全部节点」混淆；
+- **配置**：三入口分段（导入订阅 / 本地文件 / 剪贴板）+ 订阅体检卡片 + 「全量更新」+ 每条配置独立「启用 / 更新 / 删」；顶部状态显示真实节点数（`profileNodeCount`，不再被当前组的成员数污染）；
+- **诊断**：订阅体检（分步/一键）、合并全部配置、导出当前配置（v0.3.0 用户贡献）、连接/日志/DNS/规则分段。
+
+| 首页（规则模式 + 连接） | 代理（全部节点 14/14，含协议类型） |
+| --- | --- |
+| <img src="docs/screenshots/fork-v0.3.8-home.jpeg" width="260" alt="v0.3.8 首页真机截图"> | <img src="docs/screenshots/fork-v0.3.8-proxy.jpeg" width="260" alt="v0.3.8 代理页真机截图"> |
+
+| 配置（导入订阅 + 体检） | 诊断（订阅体检 + 导出当前配置） |
+| --- | --- |
+| <img src="docs/screenshots/fork-v0.3.8-config.jpeg" width="260" alt="v0.3.8 配置页真机截图"> | <img src="docs/screenshots/fork-v0.3.8-diag.jpeg" width="260" alt="v0.3.8 诊断页真机截图"> |
+
+> 上游 `real-device-*.png` 是 0.1.x 时期的截图，**未更新**；本 fork 的真机状态以 `fork-v0.3.8-*.jpeg` 为准。

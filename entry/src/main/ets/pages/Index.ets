@@ -1,4 +1,4 @@
-import { common } from '@kit.AbilityKit';
+import { bundleManager, common } from '@kit.AbilityKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ClashConfigParserService, ParsedConfigSummary, ParsedProxyNode } from '../services/ClashConfigParserService';
@@ -10,6 +10,8 @@ import {
   ConnectionInfo as ControllerConnectionInfo,
   ControllerStatus,
   ControllerTextResult,
+  ALL_NODES_GROUP,
+  leafTypeOf,
   MihomoControllerService,
   ProxyGroupInfo
 } from '../services/MihomoControllerService';
@@ -105,8 +107,34 @@ const NAV_ITEMS: NavItem[] = [
 ];
 const LOG_DOMAIN: number = 0x0001;
 const LOG_TAG: string = 'ClashHarmonyIndex';
-const APP_VERSION_NAME: string = 'v0.1.0';
-const APP_BUILD_UPDATED_AT: string = '2026-07-08 23:18';
+function readBundleVersionName(): string {
+  try {
+    const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+      bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+    if (info && info.versionName && info.versionName.length > 0) {
+      return info.versionName;
+    }
+  } catch (err) {
+    return 'unknown';
+  }
+  return 'unknown';
+}
+
+const APP_VERSION_NAME: string = `v${readBundleVersionName()}`;
+function formatUpdateStamp(): string {
+  try {
+    const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+      bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+    const when: Date = new Date(info.updateTime);
+    const pad: (value: number) => string = (value: number) => value < 10 ? `0${value}` : `${value}`;
+    return `${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())} ` +
+      `${pad(when.getHours())}:${pad(when.getMinutes())}`;
+  } catch (err) {
+    return '';
+  }
+}
+
+const APP_BUILD_UPDATED_AT: string = formatUpdateStamp();
 const DELAY_TEST_TIMEOUT_MS: number = 4500;
 const DELAY_TEST_URLS: string[] = [
   'https://cp.cloudflare.com/generate_204',
@@ -161,6 +189,10 @@ struct Index {
   @State private runtimeConfigInfo: string = '尚未生成运行配置';
   @State private proxyStatus: string = '当前配置尚未下载';
   @State private proxyNodes: ProxyNode[] = [];
+  // 配置里真实的节点数（解析当前配置得到），与「当前策略组的成员数」区分开：
+  // 策略组的成员可能是子策略组（例如 ☁️ cloudflare 的成员是 ♻️ 自动选择 / 🇭🇰 HK / 🇺🇸 US …），
+  // 那时代理页的列表长度并不等于节点数。
+  @State private profileNodeCount: number = 0;
   @State private proxySearchText: string = '';
   @State private proxyGroups: ProxyGroupInfo[] = [];
   @State private proxyGroupsSynced: boolean = false;
@@ -174,8 +206,15 @@ struct Index {
   @State private probeRunning: boolean = false;
   @State private probeStatus: string = '体检当前配置：用核心实测每个节点的连通性，把能用的节点收成一份新配置。';
   @State private probeProgress: string = '';
-  @State private probeLimit: number = 300;
-  @State private probeStrict: boolean = true;
+  // 0 表示"不设上限、全部测"。上千节点的订阅只有全测，才可能把能用的都捞出来；
+  // 之前默认 300 会让后面的节点连测都没测就被丢掉。
+  @State private probeLimit: number = 0;
+  // 默认只要求 gstatic 204 通——这才是"节点能不能用"的最低标准。
+  // 严格模式额外要求能连 GitHub raw，而那条线路在国内大多节点本来就通不了，
+  // 开着它会把大量可用节点误判成不可用。
+  @State private probeStrict: boolean = false;
+  @State private oneClickRunning: boolean = false;
+  @State private oneClickStatus: string = '';
   @State private exporting: boolean = false;
   @State private exportStatus: string = '';
   @State private mergingProfiles: boolean = false;
@@ -808,15 +847,16 @@ struct Index {
 
       const options: ProbeOptions = {
         limit: this.probeLimit,
-        concurrency: 8,
-        timeoutMs: 4000,
+        concurrency: 48,
+        timeoutMs: 5000,
         targets: this.probeStrict
           ? ['https://www.gstatic.com/generate_204', 'https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/clash.yml']
           : ['https://www.gstatic.com/generate_204'],
         requireAll: this.probeStrict
       };
       const scan: ProbeScanResult = await SubscriptionProbeService.scan(limited, options, (progress) => {
-        this.probeProgress = `${progress.tested}/${progress.total} · 可用 ${progress.alive} · ${progress.current}`;
+        this.probeProgress = `${progress.tested}/${progress.total} · 可用 ${progress.alive}`
+          + ` · 超时 ${progress.timeouts} · 失败 ${progress.errors} · ${progress.current}`;
       });
       this.probeProgress = '';
       if (scan.alive.length === 0) {
@@ -840,6 +880,111 @@ struct Index {
       this.probeRunning = false;
     }
   }
+
+  /**
+   * 一键「合并 + 体检 + 只留可用」。
+   * 用户要的是「从多个订阅里筛出可用节点合并成一份、把测不通的删掉」，
+   * 而这个目的靠单步操作拼不出来：内核只能测「已经加载进运行配置」的节点，
+   * 所以必须先把多份订阅合成一份、重连让内核把它加载起来，才谈得上逐个体检。
+   * 这里把这一串动作串成一次点击：合并 → 重连加载 → 实测全部节点 → 只写可用节点 → 再重连生效。
+   */
+  private async runMergeProbeApply(): Promise<void> {
+    if (this.oneClickRunning || this.probeRunning || this.mergingProfiles) {
+      return;
+    }
+    const context = getContext(this) as common.Context;
+    this.oneClickRunning = true;
+    this.probeProgress = '';
+    try {
+      // ① 合并全部配置里的节点
+      this.oneClickStatus = '① 正在合并全部订阅…';
+      const before: ProfileState = await ProfileStore.load(context);
+      const merged: ProbeMergeResult = await SubscriptionProbeService.mergeProfiles(context, before);
+      this.recordLog(merged.ok ? 'info' : 'warn', merged.message);
+      if (!merged.ok) {
+        this.oneClickStatus = merged.message;
+        return;
+      }
+      this.applyProfileState(merged.state);
+      await this.refreshProxyNodes(merged.state);
+
+      // ② 重连：内核只认运行配置里的节点，不重连就测不到刚合并进来的那些
+      this.oneClickStatus = `② 已合并 ${merged.nodeCount} 个节点，正在重连让内核加载…`;
+      if (this.isRuntimeConnected()) {
+        await this.toggleVpn();
+      }
+      await this.toggleVpn();
+      if (!this.isRuntimeConnected()) {
+        this.oneClickStatus = '重连失败：请先手动点「连接」确认能连上，再回来一键体检。';
+        return;
+      }
+
+      // ③ 逐个实测
+      const text: string = await this.readProfileText(merged.path);
+      const entries: ProbeEntry[] = SubscriptionProbeService.splitProxyEntries(text);
+      const running: string[] = await SubscriptionProbeService.runningLeafNames();
+      const names: string[] = SubscriptionProbeService.intersectWithRunning(entries, running);
+      if (names.length === 0) {
+        this.oneClickStatus = '合并后的节点没有被内核加载：请断开再连接一次后重试。';
+        return;
+      }
+      // 一键体检一律全量：用户要的就是"从所有订阅里筛出全部可用节点"，
+      // 这里再套一个上限就等于又把后面的节点白白丢掉。
+      const limited: string[] = names;
+      this.oneClickStatus = `③ 正在全量实测 ${limited.length} 个节点…`;
+
+      const options: ProbeOptions = {
+        limit: 0,
+        concurrency: 48,
+        timeoutMs: 5000,
+        targets: this.probeStrict
+          ? ['https://www.gstatic.com/generate_204', 'https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/clash.yml']
+          : ['https://www.gstatic.com/generate_204'],
+        requireAll: this.probeStrict
+      };
+      let lastTick: number = 0;
+      const scan: ProbeScanResult = await SubscriptionProbeService.scan(limited, options, (progress) => {
+        const now: number = Date.now();
+        if (progress.tested < progress.total && now - lastTick < 250) {
+          return;
+        }
+        lastTick = now;
+        this.probeProgress = `${progress.tested}/${progress.total} · 可用 ${progress.alive}`
+          + ` · 超时 ${progress.timeouts} · 失败 ${progress.errors}`;
+      });
+      this.probeProgress = '';
+      if (scan.alive.length === 0) {
+        this.oneClickStatus = scan.message;
+        return;
+      }
+
+      // ④ 只把可用节点写成新配置（测不通的直接不写进去 = 删除）
+      const applied: ProbeApplyResult = await SubscriptionProbeService.apply(
+        context, '全部订阅', text, scan.alive, limited.length);
+      if (!applied.ok) {
+        this.oneClickStatus = `${scan.message}；${applied.message}`;
+        return;
+      }
+      this.applyProfileState(applied.state);
+      await this.refreshProxyNodes(applied.state);
+
+      // ⑤ 再用这份「只剩可用节点」的配置重连一次，让结果立刻生效
+      this.oneClickStatus = '⑤ 正在用可用节点配置重连…';
+      if (this.isRuntimeConnected()) {
+        await this.toggleVpn();
+      }
+      await this.toggleVpn();
+      const finalConnected: boolean = this.isRuntimeConnected();
+      this.oneClickStatus = `完成：${scan.tested} 个节点实测，留下 ${scan.alive.length} 个可用，其余已删除。` +
+        (finalConnected ? '已用新配置连上。' : '新配置已保存，点「连接」即可使用。');
+      this.recordLog('info', this.oneClickStatus);
+    } catch (err) {
+      this.oneClickStatus = '一键体检失败：内部错误，请重试。';
+    } finally {
+      this.oneClickRunning = false;
+    }
+  }
+
   /**
    * 把当前运行配置（proxies + 分组 + 规则 + dns 的完整 YAML）导出到用户选的目录，
    * 方便拿到别的客户端（Karing / NekoBox / ClashBox）或发给别人。
@@ -1001,6 +1146,7 @@ struct Index {
       nodes.push(this.mapParsedProxyNode(parsed.nodes[index], index));
     }
     this.proxyNodes = nodes;
+    this.profileNodeCount = parsed.nodes.length;
     this.clearControllerProxyGroups();
   }
 
@@ -1086,9 +1232,11 @@ struct Index {
     for (let index = 0; index < group.all.length; index++) {
       const name: string = group.all[index];
       const delayState: ProxyDelayState = this.getCachedProxyDelayState(name);
+      // 合成组「全部节点（配置）」里全是真实节点，显示协议类型比重复组名有用。
+      const ownType: string = group.name === ALL_NODES_GROUP ? leafTypeOf(name) : '';
       nodes.push({
         name: name,
-        meta: `${group.name} · ${group.type}`,
+        meta: ownType.length > 0 ? ownType : `${group.name} · ${group.type}`,
         delay: delayState.delay,
         selected: name === group.now,
         status: delayState.status
@@ -1123,6 +1271,12 @@ struct Index {
 
     if (this.proxyMode === 'global' && this.hasProxyGroup(groups, 'GLOBAL')) {
       return 'GLOBAL';
+    }
+
+    // 默认落在「全部节点（配置）」：策略组常常只列子组，
+    // 直接显示某一组的成员会让人误以为配置里只有几个节点。
+    if (this.hasProxyGroup(groups, ALL_NODES_GROUP)) {
+      return ALL_NODES_GROUP;
     }
 
     const trafficGroup: string = this.findRuleTrafficProxyGroupName(groups);
@@ -2293,7 +2447,7 @@ struct Index {
           this.SectionTitle('配置摘要', '')
           Row({ space: 8 }) {
             this.Metric('订阅', `${this.profileState.items.length}`)
-            this.Metric('节点', `${this.proxyNodes.length}`)
+            this.Metric('节点', `${this.profileNodeCount}`)
             this.Metric('运行配置', this.liveRuntimeConfigState)
           }
         }
@@ -2368,8 +2522,18 @@ struct Index {
   private ProbeCard() {
     Column({ space: 8 }) {
       this.SectionTitle('订阅体检', '')
-      Text('①「合并全部配置」把所有订阅的节点合成一份 → ② 点「断开」再「连接」让这份配置跑起来 → ③「开始体检」只留下真能用的节点 → ④ 再点「断开」「连接」生效。体检期间不改动当前隧道。')
+      Text('「一键体检合并」= 合并全部订阅的节点 → 自动重连让内核加载 → 全量实测每一个节点 → 只保留能用的合成一份 → 再重连生效。测不通的节点会被直接删掉。')
         .fontSize(12).fontColor('#64748B')
+      Button(this.oneClickRunning ? '一键体检进行中…' : '一键体检合并（推荐）')
+        .width('100%').height(38).fontSize(14).fontColor('#FFFFFF').borderRadius(8)
+        .backgroundColor(this.oneClickRunning ? '#94A3B8' : '#DC2626')
+        .enabled(!this.oneClickRunning)
+        .onClick(() => { this.runMergeProbeApply() })
+      if (this.oneClickStatus.length > 0) {
+        Text(this.oneClickStatus).fontSize(12).fontColor('#B91C1C').width('100%')
+      }
+      Text('下面是分步操作，想自己控制节奏时用。')
+        .fontSize(11).fontColor('#94A3B8')
       Row({ space: 8 }) {
         Button(this.mergingProfiles ? '合并中…' : '合并全部配置')
           .height(32).fontSize(13).fontColor('#FFFFFF').borderRadius(8)
@@ -2381,10 +2545,10 @@ struct Index {
           .backgroundColor(this.probeRunning ? '#94A3B8' : '#0F766E')
           .enabled(!this.probeRunning)
           .onClick(() => { this.runSubscriptionProbe() })
-        Button(`最多测 ${this.probeLimit} 个`)
+        Button(this.probeLimit === 0 ? '分步：测全部' : `分步：最多 ${this.probeLimit} 个`)
           .height(32).fontSize(12).fontColor('#0F172A').borderRadius(8).backgroundColor('#E2E8F0')
           .onClick(() => {
-            this.probeLimit = this.probeLimit === 300 ? 800 : (this.probeLimit === 800 ? 1500 : 300);
+            this.probeLimit = this.probeLimit === 0 ? 300 : (this.probeLimit === 300 ? 800 : (this.probeLimit === 800 ? 1500 : 0));
           })
       }
       .width('100%')
@@ -3143,7 +3307,7 @@ struct Index {
     if (this.currentTab === 'proxies') {
       if (this.profileState.currentUid.length === 0) { return '请先导入配置' }
       if (this.proxyGroups.length > 0) {
-        return `节点列表 · ${this.proxyNodes.length} 个节点 · ${this.proxyGroups.length} 个分组`
+        return `节点 ${this.profileNodeCount} 个 · 分组 ${this.proxyGroups.length} 个 · 当前组 ${this.selectedProxyGroup.length > 0 ? this.selectedProxyGroup : '未选择'}`
       }
       return '节点列表 · 等待核心同步'
     }

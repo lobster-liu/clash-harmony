@@ -280,39 +280,61 @@ export class RuleTemplateService {
     const groupLines: string[] = [];
 
     // 🌐 兜底与手动选择
-    const manualMembers: string[] = [G_AUTO];
+    // 分组只引用真实存在的子组：地区节点全灭时对应地区组根本不生成，
+    // 引用就会变成死链（mihomo 会忽略，但用户点进去是空的、还会困惑）。
+    const manualMembers: string[] = [];
+    if (allNames.length > 0) {
+      manualMembers.push(G_AUTO);
+    }
     for (let index = 0; index < available.length; index++) {
       manualMembers.push(available[index]);
     }
-    manualMembers.push(G_ALL);
+    if (allNames.length > 0) {
+      manualMembers.push(G_ALL);
+    }
     manualMembers.push('DIRECT');
     groupLines.push(RuleTemplateService.selectGroup(G_MANUAL, manualMembers));
 
     // 首选项放 ♻️ 自动选择（url-test 会自己挑最快且能连通的节点），地区组排在后面。
     // 若把某个地区组放在首位，机场里该地区节点全挂时，所有走「🌐 Default」的流量都会一起失败。
-    const defaultMembers: string[] = [G_AUTO];
+    const defaultMembers: string[] = [];
+    if (allNames.length > 0) {
+      defaultMembers.push(G_AUTO);
+    }
     for (let index = 0; index < available.length; index++) {
       defaultMembers.push(available[index]);
     }
-    defaultMembers.push(G_ALL);
+    if (allNames.length > 0) {
+      defaultMembers.push(G_ALL);
+    }
     defaultMembers.push('DIRECT');
     groupLines.push(RuleTemplateService.selectGroup(G_DEFAULT, defaultMembers));
 
-    groupLines.push(RuleTemplateService.selectGroup(G_FINAL, [G_DEFAULT, 'DIRECT', G_AUTO, G_RARE, G_MANUAL]));
+    const finalMembers: string[] = [G_DEFAULT, 'DIRECT'];
+    if (allNames.length > 0) {
+      finalMembers.push(G_AUTO);
+    }
+    if (rare.length > 0) {
+      finalMembers.push(G_RARE);
+    }
+    finalMembers.push(G_MANUAL);
+    groupLines.push(RuleTemplateService.selectGroup(G_FINAL, finalMembers));
 
     const portMembers: string[] = [G_FOLLOW, 'DIRECT'];
     groupLines.push(RuleTemplateService.selectGroup(G_ODD, portMembers));
     groupLines.push(RuleTemplateService.selectGroup(G_FOLLOW, [G_FINAL]));
 
-    // 应用分组
+    // 应用分组：成员里只放真实存在的子组和节点。
+    // 死链会让 mihomo 忽略成员但组仍然显示，用户点进去是空的。
     for (let index = 0; index < RuleTemplateService.APPS.length; index++) {
       const app: AppGroup = RuleTemplateService.APPS[index];
       const members: string[] = [];
       if (app.directFirst) {
         members.push('DIRECT');
       }
-      // 同样把自检组放前面：地区组只是可选项，默认出口不由某个可能全挂的地区决定
-      members.push(G_AUTO);
+      if (allNames.length > 0) {
+        members.push(G_AUTO);
+      }
       for (let a = 0; a < available.length; a++) {
         members.push(available[a]);
       }

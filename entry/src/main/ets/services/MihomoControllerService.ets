@@ -50,6 +50,21 @@ export interface ProxyGroupInfo {
   history: ProxyDelayRecord[];
 }
 
+/**
+ * 内核里没有这个名字的策略组，它是 parseProxyGroups 合成出来的「全部真实节点」视图。
+ * 存在的理由：配置里的策略组经常是「组的组」（☁️ cloudflare 的成员是 ♻️ 自动选择 / 🇭🇰 HK /
+ * 🇺🇸 US / 🧊 冷门节点 / 🌐 Default），只看「当前组的成员」会以为整份配置只有 5 个节点。
+ */
+export const ALL_NODES_GROUP: string = '全部节点（配置）';
+
+/** 节点名 → 协议类型（Hysteria2/Vless/Shadowsocks…），供「全部节点（配置）」列表显示。 */
+const leafTypeCache: Map<string, string> = new Map<string, string>();
+
+export function leafTypeOf(name: string): string {
+  const cached: string | undefined = leafTypeCache.get(name);
+  return cached === undefined ? '' : cached;
+}
+
 export interface ProxyNodeDetail {
   name: string;
   type: string;
@@ -233,32 +248,55 @@ export class MihomoControllerService {
         return [];
       }
       const groupTypes: string[] = ['Selector', 'URLTest', 'Fallback', 'LoadBalance'];
+      // 这些不是可用的代理节点，只是内核的内置出站/占位项。
+      const nonNodeTypes: string[] = ['Direct', 'Reject', 'RejectDrop', 'Pass', 'PassRule', 'Compatible', 'Dns'];
       const result: ProxyGroupInfo[] = [];
+      const leafNames: string[] = [];
+      leafTypeCache.clear();
       const keys: string[] = Object.keys(proxies);
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i];
         const proxy = proxies[key] as Record<string, Object>;
         const type: string = (proxy['type'] as string) || '';
-        if (groupTypes.indexOf(type) >= 0) {
-          const now: string = (proxy['now'] as string) || '';
-          const all: string[] = Array.isArray(proxy['all']) ? proxy['all'] as string[] : [];
-          const rawHistory: Object[] = Array.isArray(proxy['history']) ? proxy['history'] as Object[] : [];
-          const history: ProxyDelayRecord[] = [];
-          for (let j = 0; j < rawHistory.length; j++) {
-            const record = rawHistory[j] as Record<string, Object>;
-            history.push({
-              time: (record['time'] as string) || '',
-              delay: (record['delay'] as number) || 0
-            });
-          }
-          result.push({
-            name: key,
-            type: type,
-            now: now,
-            all: all,
-            history: history
+        if (groupTypes.indexOf(type) < 0 && nonNodeTypes.indexOf(type) < 0) {
+          leafNames.push(key);
+          leafTypeCache.set(key, type);
+        }
+        if (groupTypes.indexOf(type) < 0) {
+          continue;
+        }
+        // GLOBAL 是内核内置的“全局出站”选择器：它的成员里混着其他策略组、
+        // DIRECT/REJECT，不是节点目录，别把它塞进可点的组芯片。
+        if (key === 'GLOBAL' && leafNames.length > 0) {
+          continue;
+        }
+        const now: string = (proxy['now'] as string) || '';
+        const all: string[] = Array.isArray(proxy['all']) ? proxy['all'] as string[] : [];
+        const rawHistory: Object[] = Array.isArray(proxy['history']) ? proxy['history'] as Object[] : [];
+        const history: ProxyDelayRecord[] = [];
+        for (let j = 0; j < rawHistory.length; j++) {
+          const record = rawHistory[j] as Record<string, Object>;
+          history.push({
+            time: (record['time'] as string) || '',
+            delay: (record['delay'] as number) || 0
           });
         }
+        result.push({
+          name: key,
+          type: type,
+          now: now,
+          all: all,
+          history: history
+        });
+      }
+      if (leafNames.length > 0) {
+        result.unshift({
+          name: ALL_NODES_GROUP,
+          type: 'Selector',
+          now: '',
+          all: leafNames,
+          history: []
+        });
       }
       return result;
     } catch (err) {
