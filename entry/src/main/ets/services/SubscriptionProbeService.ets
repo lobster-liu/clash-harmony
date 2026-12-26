@@ -27,6 +27,8 @@ export interface ProbeProgress {
   tested: number;
   total: number;
   alive: number;
+  timeouts: number;
+  errors: number;
   current: string;
 }
 
@@ -36,6 +38,14 @@ export interface ProbeScanResult {
   alive: string[];
   delays: Map<string, number>;
   tested: number;
+  timeouts: number;
+  errors: number;
+}
+
+/** 单个节点的实测结果：delay>0 即可用；reason 说明失败原因（timeout / error / ''）。 */
+export interface ProbeTestResult {
+  delay: number;
+  reason: string;
 }
 
 export interface ProbeApplyResult {
@@ -202,12 +212,14 @@ export class SubscriptionProbeService {
     const total: number = names.length;
     const delays: Map<string, number> = new Map<string, number>();
     if (total === 0) {
-      return { ok: false, message: '没有候选节点', alive: [], delays: delays, tested: 0 };
+      return { ok: false, message: '没有候选节点', alive: [], delays: delays, tested: 0, timeouts: 0, errors: 0 };
     }
 
     const concurrency: number = options.concurrency > 0 ? options.concurrency : 6;
     let cursor: number = 0;
     let tested: number = 0;
+    let timeouts: number = 0;
+    let errors: number = 0;
 
     const worker = async (): Promise<void> => {
       while (true) {
@@ -217,12 +229,16 @@ export class SubscriptionProbeService {
           return;
         }
         const name: string = names[index];
-        const delay: number = await SubscriptionProbeService.testOne(name, options);
+        const outcome: ProbeTestResult = await SubscriptionProbeService.testOne(name, options);
         tested += 1;
-        if (delay > 0) {
-          delays.set(name, delay);
+        if (outcome.delay > 0) {
+          delays.set(name, outcome.delay);
+        } else if (outcome.reason === 'timeout') {
+          timeouts += 1;
+        } else {
+          errors += 1;
         }
-        onProgress({ tested: tested, total: total, alive: delays.size, current: name });
+        onProgress({ tested: tested, total: total, alive: delays.size, timeouts: timeouts, errors: errors, current: name });
       }
     };
 
@@ -233,6 +249,55 @@ export class SubscriptionProbeService {
     }
     await Promise.all(workers);
 
+    // 二次补测：第一轮失败的节点再给一次机会。
+    // 实测里失败的节点绝大多数是"快速被拒"（握手就挂），补测几乎不额外花时间，
+    // 但能救回刚好吃到限速/瞬断的那一小撮节点。
+    const failed: string[] = [];
+    for (let index = 0; index < total; index++) {
+      if (!delays.has(names[index])) {
+        failed.push(names[index]);
+      }
+    }
+    if (failed.length > 0) {
+      // 补测用更短的超时 + 更高的并发：第一轮失败的节点基本都是"静默丢包"型，
+      // 给满超时只是拖时间，快速再给一次机会已经够用。
+      const retryOptions: ProbeOptions = {
+        limit: 0,
+        concurrency: Math.max(16, concurrency),
+        timeoutMs: Math.min(3000, options.timeoutMs),
+        targets: options.targets,
+        requireAll: options.requireAll
+      };
+      const retryConcurrency: number = Math.max(16, concurrency);
+      let retryCursor: number = 0;
+      let retried: number = 0;
+      const retryWorker = async (): Promise<void> => {
+        while (true) {
+          const index: number = retryCursor;
+          retryCursor += 1;
+          if (index >= failed.length) {
+            return;
+          }
+          const name: string = failed[index];
+          const outcome: ProbeTestResult = await SubscriptionProbeService.testOne(name, retryOptions);
+          retried += 1;
+          if (outcome.delay > 0) {
+            delays.set(name, outcome.delay);
+          }
+          onProgress({
+            tested: tested, total: total, alive: delays.size, timeouts: timeouts, errors: errors,
+            current: `补测 ${retried}/${failed.length}：${name}`
+          });
+        }
+      };
+      const retryWorkers: Promise<void>[] = [];
+      const retryPool: number = Math.min(retryConcurrency, failed.length);
+      for (let index = 0; index < retryPool; index++) {
+        retryWorkers.push(retryWorker());
+      }
+      await Promise.all(retryWorkers);
+    }
+
     const alive: string[] = [];
     delays.forEach((value: number, key: string) => {
       alive.push(key);
@@ -240,12 +305,17 @@ export class SubscriptionProbeService {
     // 按延迟从低到高，生成的“可用节点”列表顺带就是按速度排的
     alive.sort((left: string, right: string) => (delays.get(left) || 0) - (delays.get(right) || 0));
 
+    const detail: string = `（超时 ${timeouts} 个、握手失败 ${errors} 个）`;
     return {
       ok: alive.length > 0,
-      message: alive.length > 0 ? `体检完成：可用 ${alive.length}/${total}` : `体检完成：没有可用节点（共测 ${total} 个）`,
+      message: alive.length > 0
+        ? `体检完成：可用 ${alive.length}/${total} ${detail}`
+        : `体检完成：没有可用节点（共测 ${total} 个）${detail}`,
       alive: alive,
       delays: delays,
-      tested: tested
+      tested: tested,
+      timeouts: timeouts,
+      errors: errors
     };
   }
 
@@ -390,8 +460,10 @@ export class SubscriptionProbeService {
 
   private static renderProxies(entries: ProbeEntry[]): string {
     const body: string[] = ['proxies:'];
+    const nodeNames: string[] = [];
     for (let index = 0; index < entries.length; index++) {
       const entry: ProbeEntry = entries[index];
+      nodeNames.push(entry.name);
       const dashIndent: number = SubscriptionProbeService.entryDashIndent(entry.lines);
       for (let lineIndex = 0; lineIndex < entry.lines.length; lineIndex++) {
         const line: string = entry.lines[lineIndex];
@@ -403,7 +475,37 @@ export class SubscriptionProbeService {
         body.push(`${SubscriptionProbeService.spaces(2 + shifted)}${line.trim()}`);
       }
     }
+    // 必须有 proxy-groups 和 rules，否则 Clash 内核会把配置当成无效 YAML，
+    // fallback 只加载一小部分节点，导致 /proxies 里看不到刚合并进来的全部节点。
+    body.push('');
+    body.push('proxy-groups:');
+    body.push('  - name: ♻️ 自动选择');
+    body.push('    type: url-test');
+    body.push('    url: https://www.gstatic.com/generate_204');
+    body.push('    interval: 300');
+    body.push('    proxies:');
+    for (let index = 0; index < nodeNames.length; index++) {
+      body.push(`      - ${SubscriptionProbeService.yamlString(nodeNames[index])}`);
+    }
+    body.push('  - name: 🎯 全部节点');
+    body.push('    type: select');
+    body.push('    proxies:');
+    body.push('      - ♻️ 自动选择');
+    for (let index = 0; index < nodeNames.length; index++) {
+      body.push(`      - ${SubscriptionProbeService.yamlString(nodeNames[index])}`);
+    }
+    body.push('rules:');
+    body.push('  - MATCH,🎯 全部节点');
     return `${body.join('\n')}\n`;
+  }
+
+  /** 输出 YAML 字符串字面量，名字里有 # 或特殊字符时必须加引号。 */
+  private static yamlString(value: string): string {
+    if (/^[A-Za-z0-9_\-]+$/.test(value)) {
+      return value;
+    }
+    const escaped: string = value.replace(/'/g, "''");
+    return `'${escaped}'`;
   }
 
   /** 节点定义的指纹：去掉 name 行后的其余字段，用来识别「同一个节点出现两次」。 */
@@ -446,27 +548,38 @@ export class SubscriptionProbeService {
     return { name: name, lines: lines };
   }
 
-  private static async testOne(name: string, options: ProbeOptions): Promise<number> {    let best: number = -1;
+  private static async testOne(name: string, options: ProbeOptions): Promise<ProbeTestResult> {
+    let best: number = -1;
+    let timedOut: boolean = false;
     const targets: string[] = options.targets.length > 0 ? options.targets : ['https://www.gstatic.com/generate_204'];
     for (let index = 0; index < targets.length; index++) {
       const result: ControllerTextResult = await MihomoControllerService.testDelay(name, options.timeoutMs, targets[index]);
       if (!result.ok) {
+        if (SubscriptionProbeService.looksLikeTimeout(result.raw)) {
+          timedOut = true;
+        }
         if (options.requireAll) {
-          return -1;
+          return { delay: -1, reason: timedOut ? 'timeout' : 'error' };
         }
         continue;
       }
       const delay: number = SubscriptionProbeService.parseDelay(result.raw);
       if (delay > 0) {
         if (!options.requireAll) {
-          return delay;
+          return { delay: delay, reason: '' };
         }
         best = best < 0 || delay < best ? delay : best;
       } else if (options.requireAll) {
-        return -1;
+        return { delay: -1, reason: timedOut ? 'timeout' : 'error' };
       }
     }
-    return best;
+    return { delay: best, reason: best > 0 ? '' : (timedOut ? 'timeout' : 'error') };
+  }
+
+  /** mihomo 测速失败时正文里会带 timeout / deadline exceeded 之类的字样，用来区分“太慢”和“握手失败”。 */
+  private static looksLikeTimeout(raw: string): boolean {
+    const text: string = (raw || '').toLowerCase();
+    return text.indexOf('timeout') >= 0 || text.indexOf('deadline') >= 0 || text.indexOf('timed out') >= 0;
   }
 
   private static parseDelay(raw: string): number {

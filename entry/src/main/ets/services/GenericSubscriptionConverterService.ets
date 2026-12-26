@@ -19,6 +19,16 @@ interface ShadowsocksNode {
   plugin: string;
   pluginMode: string;
   pluginHost: string;
+  // vless/vmess 扩展字段（ss 节点留空）
+  protocol: string; // 'ss' | 'vless' | 'vmess'
+  uuid: string;
+  flow: string; // xtls-rprx-vision 等
+  sni: string;
+  network: string; // tcp / ws / grpc
+  path: string;
+  realityPublicKey: string;
+  realityShortId: string;
+  fingerprint: string;
 }
 
 export class GenericSubscriptionConverterService {
@@ -218,12 +228,90 @@ export class GenericSubscriptionConverterService {
     const nodes: ShadowsocksNode[] = [];
     const lines: string[] = text.split('\n');
     for (let index = 0; index < lines.length; index++) {
-      const node: ShadowsocksNode | undefined = GenericSubscriptionConverterService.parseShadowsocksUri(lines[index].trim(), nodes.length + 1);
-      if (node) {
-        nodes.push(node);
+      const trimmed: string = lines[index].trim();
+      if (trimmed.startsWith('vless://')) {
+        const vlessNode: ShadowsocksNode | undefined = GenericSubscriptionConverterService.parseVlessUri(trimmed, nodes.length + 1);
+        if (vlessNode) {
+          nodes.push(vlessNode);
+        }
+        continue;
+      }
+      if (trimmed.startsWith('ss://')) {
+        const node: ShadowsocksNode | undefined = GenericSubscriptionConverterService.parseShadowsocksUri(trimmed, nodes.length + 1);
+        if (node) {
+          nodes.push(node);
+        }
       }
     }
     return nodes;
+  }
+
+  /** 解析 vless:// URI，支持 reality（security=reality）。失败返回 undefined。 */
+  private static parseVlessUri(uri: string, fallbackIndex: number): ShadowsocksNode | undefined {
+    let body: string = uri.substring('vless://'.length);
+    let name: string = `VLESS-${fallbackIndex}`;
+    const hashIndex: number = body.indexOf('#');
+    if (hashIndex >= 0) {
+      name = GenericSubscriptionConverterService.safeDecodeURIComponent(body.substring(hashIndex + 1));
+      body = body.substring(0, hashIndex);
+    }
+
+    let query: string = '';
+    const queryIndex: number = body.indexOf('?');
+    if (queryIndex >= 0) {
+      query = body.substring(queryIndex + 1);
+      body = body.substring(0, queryIndex);
+    }
+
+    const atIndex: number = body.lastIndexOf('@');
+    if (atIndex < 0) {
+      return undefined;
+    }
+    const uuid: string = body.substring(0, atIndex);
+    const hostPort: string = body.substring(atIndex + 1);
+    const hostPortIndex: number = GenericSubscriptionConverterService.findHostPortSeparator(hostPort);
+    if (hostPortIndex < 0) {
+      return undefined;
+    }
+    const server: string = GenericSubscriptionConverterService.cleanHost(hostPort.substring(0, hostPortIndex));
+    const portText: string = hostPort.substring(hostPortIndex + 1);
+    const port: number = parseInt(portText, 10);
+    if (Number.isNaN(port) || port <= 0) {
+      return undefined;
+    }
+
+    const security: string = GenericSubscriptionConverterService.readQueryParam(query, 'security');
+    const flow: string = GenericSubscriptionConverterService.readQueryParam(query, 'flow');
+    const sni: string = GenericSubscriptionConverterService.readQueryParam(query, 'sni');
+    const fp: string = GenericSubscriptionConverterService.readQueryParam(query, 'fp');
+    const pbk: string = GenericSubscriptionConverterService.readQueryParam(query, 'pbk');
+    const sid: string = GenericSubscriptionConverterService.readQueryParam(query, 'sid');
+    const type: string = GenericSubscriptionConverterService.readQueryParam(query, 'type') || 'tcp';
+
+    if (security !== 'reality' && security !== 'tls' && security.length > 0) {
+      // 目前只支持 reality/tls 的 vless，其它 security 类型先丢弃
+      return undefined;
+    }
+
+    return {
+      name: name,
+      server: server,
+      port: port,
+      cipher: 'none',
+      password: '',
+      plugin: '',
+      pluginMode: '',
+      pluginHost: '',
+      protocol: 'vless',
+      uuid: uuid,
+      flow: flow,
+      sni: sni,
+      network: type,
+      path: GenericSubscriptionConverterService.readQueryParam(query, 'path'),
+      realityPublicKey: pbk,
+      realityShortId: sid,
+      fingerprint: fp
+    };
   }
 
   private static parseShadowsocksUri(uri: string, fallbackIndex: number): ShadowsocksNode | undefined {
@@ -285,7 +373,16 @@ export class GenericSubscriptionConverterService {
       password: userInfo.substring(userColonIndex + 1),
       plugin: plugin.plugin,
       pluginMode: plugin.mode,
-      pluginHost: plugin.host
+      pluginHost: plugin.host,
+      protocol: 'ss',
+      uuid: '',
+      flow: '',
+      sni: '',
+      network: '',
+      path: '',
+      realityPublicKey: '',
+      realityShortId: '',
+      fingerprint: ''
     };
   }
 
@@ -375,6 +472,27 @@ export class GenericSubscriptionConverterService {
     for (let index = 0; index < nodes.length; index++) {
       const node: ShadowsocksNode = nodes[index];
       lines.push(`  - name: ${GenericSubscriptionConverterService.yamlString(node.name)}`);
+      if (node.protocol === 'vless') {
+        lines.push('    type: vless');
+        lines.push(`    server: ${GenericSubscriptionConverterService.yamlString(node.server)}`);
+        lines.push(`    port: ${node.port}`);
+        lines.push(`    uuid: ${GenericSubscriptionConverterService.yamlString(node.uuid)}`);
+        lines.push(`    udp: ${node.flow.length > 0 ? 'false' : 'true'}`);
+        if (node.flow.length > 0) {
+          lines.push(`    flow: ${GenericSubscriptionConverterService.yamlString(node.flow)}`);
+        }
+        lines.push('    tls: true');
+        lines.push('    client-fingerprint: chrome');
+        lines.push(`    servername: ${GenericSubscriptionConverterService.yamlString(node.sni)}`);
+        if (node.realityPublicKey.length > 0) {
+          lines.push('    reality-opts:');
+          lines.push(`      public-key: ${GenericSubscriptionConverterService.yamlString(node.realityPublicKey)}`);
+          if (node.realityShortId.length > 0) {
+            lines.push(`      short-id: ${GenericSubscriptionConverterService.yamlString(node.realityShortId)}`);
+          }
+        }
+        continue;
+      }
       lines.push('    type: ss');
       lines.push(`    server: ${GenericSubscriptionConverterService.yamlString(node.server)}`);
       lines.push(`    port: ${node.port}`);
