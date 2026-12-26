@@ -59,10 +59,25 @@ Clash Harmony 是一个 HarmonyOS / ArkTS Stage 工程，用于在鸿蒙设备�
 
 > 说明：以上改动都在真机上验证过，测试设备为 HUAWEI Pura X Max 典藏版（`HOP-AL10`，API 26，`deviceType=phone`）。
 
+### 7. 订阅体检两大修复（v0.3.9）：合并后只测到一小部分节点 + 订阅里的 vless reality 节点被丢掉
+
+**现象**：合并全部订阅后点「一键体检合并」，节点明明有上千个，体检里却只有几十个参与实测（例如合并 1889 个节点，只测到 29 个）；另外同一份订阅在别的客户端有 6 个节点，App 里只保存了 4 个。
+
+**原因**：
+- `SubscriptionProbeService.renderProxies()` 生成的体检配置只有 `proxies:` 段，没有 `proxy-groups:` 和 `rules:`。mihomo 把这种配置当作不完整、只回退加载一小部分节点，`/proxies` 里看不到合并进来的其余节点——而体检只测内核里已加载的叶子节点，所以剩下的节点根本没被测到。
+- 通用订阅转换器 `GenericSubscriptionConverterService` 只认 `ss://`，`vless://`（reality）URI 被直接跳过。
+
+**改动**：
+- `renderProxies()` 在 `proxies:` 之后补上 `proxy-groups:`（`♻️ 自动选择` url-test：gstatic 204、interval 300；`🎯 全部节点` select）和 `rules:`（`MATCH,🎯 全部节点`）；节点名经 `yamlString()` 做 YAML 单引号转义，避免 emoji / `#` 之类字符破坏解析。
+- `GenericSubscriptionConverterService` 新增 `parseVlessUri()`，解析 `vless://uuid@host:port?security=reality&pbk=…&sid=…&fp=…&sni=…&flow=…&type=tcp#name`；`buildClashYaml()` 按协议分流，vless 节点输出 `type: vless` + `reality-opts`。
+
+**验证**（v0.3.9，`versionCode 3000009`，Pura X Max / `HOP-AL10` / API 26）：合并后的 1889 个节点完成全量实测（修复前只测到 29 个），留下 16 个可用；合并产物 `merged_1796396501704.yaml`（1885 个节点条目）里含 8 个 vless 节点（此前订阅里的 vless reality 会被整段丢弃）。
+
 ## 当前状态
 
-更新时间：2026-07-09
+更新时间：2026-12-27
 
+- 本 fork 版本：`v0.3.9`（`versionCode 3000009`）
 - 真机包名：`io.github.clashharmony.app`
 - 主入口：`EntryAbility`
 - VPN 扩展：`ClashVpnExtensionAbility`
@@ -430,7 +445,9 @@ $HDC -t <device-serial> install -r entry/build/default/outputs/default/entry-def
 | --- | --- |
 | <img src="docs/screenshots/real-device-profiles.png" width="260" alt="配置页真机截图"> | <img src="docs/screenshots/real-device-diagnostics.png" width="260" alt="诊断页真机截图"> |
 
-## 本 fork 真机截图（v0.3.8，HUAWEI Pura X Max / HOP-AL10 / API 26）
+## 本 fork 真机截图（v0.3.8 时拍摄，界面与 v0.3.9 相同）
+
+> 截图拍摄于 v0.3.8；v0.3.9 只修了体检配置生成与 vless 解析，界面没有变化，以下截图仍代表当前界面。
 
 以下截图对应本 fork 在 v0.3.8 的实际界面，与上游 `real-device-*.png` 的差异体现了 v0.1.x → v0.3.8 的改动：
 
@@ -447,4 +464,4 @@ $HDC -t <device-serial> install -r entry/build/default/outputs/default/entry-def
 | --- | --- |
 | <img src="docs/screenshots/fork-v0.3.8-config.jpeg" width="260" alt="v0.3.8 配置页真机截图"> | <img src="docs/screenshots/fork-v0.3.8-diag.jpeg" width="260" alt="v0.3.8 诊断页真机截图"> |
 
-> 上游 `real-device-*.png` 是 0.1.x 时期的截图，**未更新**；本 fork 的真机状态以 `fork-v0.3.8-*.jpeg` 为准。
+> 上游 `real-device-*.png` 是 0.1.x 时期的截图，**未更新**；本 fork 的真机状态以 `fork-v0.3.8-*.jpeg` 为准（截图拍于 v0.3.8，v0.3.9 界面未变）。

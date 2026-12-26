@@ -21,8 +21,8 @@
 1. 读当前配置文本，用 `SubscriptionProbeService.splitProxyEntries()` 切出节点条目（兼容缩进/顶格两种写法，跳过 `wireguard` 等内核不支持的出站）；
 2. `MihomoControllerService.getProxies()` 取内核里真实加载的叶子节点（排除 `DIRECT/REJECT/GLOBAL/COMPATIBLE/PASS/PASS-RULE/REJECT-DROP` 与所有组）；
 3. 两者取交集——**只测已经在内核里跑着的节点**；
-4. 并发（默认 8）对每个节点做 `GET /proxies/<name>/delay?timeout=4000&url=<目标>`；默认目标 `https://www.gstatic.com/generate_204`，任一目标通过即算可用；
-5. 用存活节点生成 `<files>/profiles/probe_<ts>.yaml`（只含 `proxies:`），登记成「<原配置名>-可用」并设为当前；
+4. 并发（v0.3.4 起 48，单节点超时 5000 ms）对每个节点做 `GET /proxies/<name>/delay?timeout=<超时>&url=<目标>`；默认目标 `https://www.gstatic.com/generate_204`，任一目标通过即算可用；首轮失败的节点再用 3000 ms 短超时补测一轮；
+5. 用存活节点生成 `<files>/profiles/probe_<ts>.yaml`（v0.3.9 起含 `proxies:` + `proxy-groups:` + `rules:`，保证内核把全部节点都加载进来），登记成「<原配置名>-可用」并设为当前；
 6. 提示「点『断开』再『连接』生效（当前隧道未受影响）」。
 
 ## 3. 为什么不用热重载（重要）
@@ -59,7 +59,7 @@
 
 - 只能测**当前正在运行**的节点。刚导入、还没连接的订阅，先点「连接」让这批节点进内核，再体检。
 - 体检期间节点延迟会被如实计入，但已被 doh/域名劫持影响的节点无法识别。
-- 生成的配置只含 `proxies:`，分组与规则由内置模板在连接时生成（见 `docs/routing-rules.md`）。
+- 生成的体检配置含 `proxies:` + `proxy-groups:`（`♻️ 自动选择` url-test、`🎯 全部节点` select）+ `rules:`（`MATCH,🎯 全部节点`）；v0.3.9 之前只有 `proxies:`，内核会回退成只加载一小部分节点，导致全量体检只测到几十个节点。运行时的分组与规则仍由内置模板在连接时生成（见 `docs/routing-rules.md`）。
 - `wireguard`/`wg`/`tailscale` 出站会被丢弃：随包内核没有编译 gVisor，存在这类节点会让整份配置加载失败。
 
 ## 7. 合并全部配置 + 严格体检（0.2.2 起）
